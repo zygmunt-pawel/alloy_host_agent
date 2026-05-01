@@ -120,20 +120,106 @@ exposed to the host (`9009` and `4317` respectively).
 
 ### 3. Direct to Grafana Cloud (no lgtmp_compose)
 
-```bash
-# Grafana Cloud Mimir push (Prometheus protocol):
-REMOTE_PROMETHEUS_URL=https://prometheus-prod-08.grafana.net/api/prom/push
-REMOTE_PROMETHEUS_AUTH=Basic <base64(instance_id:token)>
+You can push everything straight to Grafana Cloud — no central LGTMP stack,
+no upstream alloy, this agent does everything. **Two changes** vs scenario
+2: edit `/etc/default/alloy` (env vars), and edit `/etc/alloy/config.alloy`
+once to switch the OTLP exporter from gRPC to HTTP.
 
-# Grafana Cloud OTLP gateway (HTTP):
-REMOTE_OTLP_ENDPOINT=https://otlp-gateway-prod.grafana.net:443
-REMOTE_OTLP_AUTH=Basic <base64(instance_id:token)>
+#### 3a. Get your credentials
+
+Grafana Cloud → Stack → "OpenTelemetry" / "Prometheus" / "Loki" / etc.
+sections all show:
+- `instance_id` (number, sometimes called "username")
+- API token (starts with `glc_...`)
+
+Encode them as Basic auth:
+```bash
+INSTANCE_ID="123456"
+TOKEN="glc_..."
+echo -n "$INSTANCE_ID:$TOKEN" | base64
+# → MTIzNDU2OmdsY18uLi4=
 ```
 
-> Note: Grafana Cloud's OTLP gateway is HTTP-only. The default
-> `config.alloy` uses `otelcol.exporter.otlp` (gRPC). For HTTP, swap it
-> for `otelcol.exporter.otlphttp` — or run a local upstream alloy that
-> handles the protocol/path translation.
+Use the result as the password component of `Basic <b64>`.
+
+#### 3b. Set env vars in `/etc/default/alloy`
+
+```bash
+# Mimir / Prometheus push — gRPC works as-is, no config edits needed:
+REMOTE_PROMETHEUS_URL=https://prometheus-prod-08-eu-west-2.grafana.net/api/prom/push
+REMOTE_PROMETHEUS_AUTH=Basic MTIzNDU2OmdsY18uLi4=
+
+# OTLP gateway — Grafana Cloud is HTTP-only (see 3c below):
+REMOTE_OTLP_ENDPOINT=https://otlp-gateway-prod-eu-west-2.grafana.net/otlp
+REMOTE_OTLP_AUTH=Basic MTIzNDU2OmdsY18uLi4=
+```
+
+(Replace region prefix `eu-west-2` with whatever your stack is on —
+visible in your Grafana Cloud UI.)
+
+#### 3c. Switch the OTLP exporter from gRPC to HTTP
+
+Grafana Cloud's OTLP gateway accepts **HTTP only** (no gRPC endpoint).
+The default `config.alloy` ships with `otelcol.exporter.otlp` (gRPC) for
+self-hosted setups; for Grafana Cloud, switch it to `otelcol.exporter.otlphttp`.
+
+Edit `/etc/alloy/config.alloy`. Find this block:
+
+```alloy
+otelcol.exporter.otlp "upstream_otlp" {
+  client {
+    endpoint = sys.env("REMOTE_OTLP_ENDPOINT")
+    auth     = otelcol.auth.headers.upstream_otlp_auth.handler
+    tls {
+      insecure = true
+    }
+  }
+}
+```
+
+Replace the whole block with:
+
+```alloy
+otelcol.exporter.otlphttp "upstream_otlp" {
+  client {
+    endpoint = sys.env("REMOTE_OTLP_ENDPOINT")
+    auth     = otelcol.auth.headers.upstream_otlp_auth.handler
+    // TLS is auto-enabled because endpoint starts with https://
+  }
+}
+```
+
+Then in the `otelcol.receiver.otlp.from_app.output` block, change every
+reference from `otelcol.exporter.otlp.upstream_otlp.input` to
+`otelcol.exporter.otlphttp.upstream_otlp.input` (3 lines: logs, traces,
+metrics).
+
+Restart:
+```bash
+sudo systemctl restart alloy
+sudo journalctl -u alloy -f
+```
+
+You should see `level=info ... msg="upstream_otlp started"` and your app's
+data appearing in Grafana Cloud Explore within a minute.
+
+#### 3d. What lands where in Grafana Cloud
+
+- `node_*`, `container_*` metrics → **Mimir** (queryable in Explore as
+  `prometheus-prod-08-...`)
+- App OTLP **logs** → **Loki** (gateway routes by signal type)
+- App OTLP **traces** → **Tempo** (gateway routes)
+- App OTLP **metrics** → **Mimir** (gateway routes; appears alongside
+  `node_*` and `container_*`)
+
+#### 3e. Pyroscope is separate
+
+Pyroscope profiles do NOT go through this agent's OTLP forwarder
+(Pyroscope uses its own native HTTP push protocol, not OTLP). Configure
+your application's pyroscope agent (e.g. `rust_telemetry`'s
+`ProfilingConfig`) to push directly to
+`https://profiles-prod-008.grafana.net:443` with the same instance_id +
+token credentials.
 
 ## What gets emitted
 
