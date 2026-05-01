@@ -1,0 +1,90 @@
+// alloy_host_agent — pre-configured Grafana Alloy running natively on a host
+// (no Docker container around alloy itself). Collects:
+//
+//   1. Host metrics    (CPU/RAM/disk/network — via prometheus.exporter.unix)
+//   2. Container metrics (per-container CPU/RAM/limits — via prometheus.exporter.cadvisor)
+//   3. App OTLP        (logs/traces/metrics from local apps on localhost:4317)
+//
+// Forwards everything upstream:
+//   - host & container metrics → REMOTE_PROMETHEUS_URL (Mimir/Prometheus push)
+//   - app OTLP                 → REMOTE_OTLP_ENDPOINT  (upstream alloy / OTel collector)
+//
+// All upstream URLs and auth are read from environment variables loaded by
+// systemd from /etc/default/alloy — edit that file (not this one) to point
+// at your LGTMP stack or Grafana Cloud.
+
+// === HOST METRICS (node_exporter equivalent) ===========================
+// Reads /proc and /sys. Native binary already has access; no host mounts
+// needed (unlike the containerized version). Emits node_* metrics.
+prometheus.exporter.unix "host" { }
+
+// === CONTAINER METRICS (cAdvisor equivalent) ============================
+// Talks to the local docker daemon via /var/run/docker.sock. Emits
+// container_* metrics with per-container labels and resource limits
+// (container_spec_cpu_quota, container_spec_memory_limit_bytes, ...).
+//
+// If the host doesn't run docker, comment this whole block out and remove
+// `prometheus.exporter.cadvisor.containers.targets` from the scrape below.
+prometheus.exporter.cadvisor "containers" {
+  docker_host = "unix:///var/run/docker.sock"
+}
+
+// === SCRAPE BOTH EXPORTERS ==============================================
+prometheus.scrape "self" {
+  targets = concat(
+    prometheus.exporter.unix.host.targets,
+    prometheus.exporter.cadvisor.containers.targets,
+  )
+  scrape_interval = "15s"
+  forward_to = [prometheus.remote_write.upstream_prom.receiver]
+}
+
+// === REMOTE WRITE: PROMETHEUS METRICS ===================================
+// Pushes node_* and container_* metrics to a Mimir / Prometheus / Grafana
+// Cloud endpoint. Auth is optional — leave REMOTE_PROMETHEUS_AUTH empty if
+// the upstream doesn't require it.
+prometheus.remote_write "upstream_prom" {
+  endpoint {
+    url = sys.env("REMOTE_PROMETHEUS_URL")
+    headers = {
+      "authorization" = sys.env("REMOTE_PROMETHEUS_AUTH"),
+    }
+  }
+}
+
+// === OTLP RECEIVER (for local apps) =====================================
+// Listens on localhost:4317 (gRPC) and localhost:4318 (HTTP). Bound to the
+// loopback interface so only processes on this host can push (no port
+// exposed to the network). Forwards everything upstream over OTLP.
+otelcol.receiver.otlp "from_app" {
+  grpc { endpoint = "127.0.0.1:4317" }
+  http { endpoint = "127.0.0.1:4318" }
+  output {
+    logs    = [otelcol.exporter.otlp.upstream_otlp.input]
+    traces  = [otelcol.exporter.otlp.upstream_otlp.input]
+    metrics = [otelcol.exporter.otlp.upstream_otlp.input]
+  }
+}
+
+otelcol.exporter.otlp "upstream_otlp" {
+  client {
+    endpoint = sys.env("REMOTE_OTLP_ENDPOINT")
+    auth     = otelcol.auth.headers.upstream_otlp_auth.handler
+    tls {
+      // Insecure for in-cluster / LAN. For TLS upstream (https://...) alloy
+      // detects the scheme automatically; this block can stay (it's only
+      // honored when scheme is non-TLS).
+      insecure = true
+    }
+  }
+}
+
+// Auth header for OTLP upstream. Empty REMOTE_OTLP_AUTH = no auth header
+// is sent — but the alloy syntax requires a value, so we always include it.
+// If the upstream doesn't validate, an empty string is accepted.
+otelcol.auth.headers "upstream_otlp_auth" {
+  header {
+    key   = "authorization"
+    value = sys.env("REMOTE_OTLP_AUTH")
+  }
+}
